@@ -46,6 +46,8 @@ B64 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
 
 # pattern identifier -> a line that must trigger it
 POSITIVE_SAMPLES = {
+    # --- SECRETS01 : entropy (advisory) ---------------------------------
+    "token": 'SESSION_SECRET = "' + _fill(ALNUM, 40) + '"',
     # --- SECRETS00 : allowlist ------------------------------------------
     # These are real, published, and owned by nobody. They are here so a
     # typo in an allowlist entry fails the build instead of quietly
@@ -88,12 +90,22 @@ POSITIVE_SAMPLES = {
     "aws_mws_token": "amzn.mws.01234567-89ab-cdef-0123-456789abcdef",
     "gcp_api_key": "GOOGLE_API_KEY=AIza" + _fill(ALNUM, 35),
     "gcp_oauth_client_secret": "GOCSPX-" + _fill(ALNUM, 28),
-    "gcp_service_account": '  "type": "service_account",',
     "gcp_private_key_id": '  "private_key_id": "' + _fill(HEX, 40) + '",',
     "gcp_legacy_oauth_secret": '{"client_secret": "' + _fill(ALNUM, 24) + '"}',
     "azure_storage_key": "AccountKey=" + _fill(B64, 86) + "==",
     "azure_sas_token": "https://x.blob.core.windows.net/c?sig=" + _fill(ALNUM, 45) + "%3D",
     "azure_ad_secret": "AZURE_CLIENT_SECRET=abc8Q~" + _fill(ALNUM, 34),
+    "hetzner_token": "HCLOUD_TOKEN=" + _fill(ALNUM, 64),
+    # the Terraform provider form: no "hcloud" on the line to anchor to
+    "hetzner_tf_token": '  token = "' + _fill(ALNUM, 64) + '"',
+    "digitalocean_token": "DIGITALOCEAN_TOKEN=dop_v1_" + _fill(HEX, 64),
+    "digitalocean_spaces_key": "SPACES_KEY=DO00" + _fill(UPPER, 16),
+    "linode_token": 'linode_token = "' + _fill(HEX, 64) + '"',
+    "scaleway_access_key": "SCW_ACCESS_KEY=SCW" + _fill(UPPER, 17),
+    "scaleway_secret_key": "SCW_SECRET_KEY=01234567-89ab-cdef-0123-456789abcdef",
+    "cloudflare_origin_ca_key": "v1.0-" + _fill(HEX, 24) + "-" + _fill(ALNUM, 120),
+    "flyio_token": "FLY_API_TOKEN=FlyV1 fm2_" + _fill(ALNUM, 60),
+    "flyio_legacy_token": "FLY_ACCESS_TOKEN=fo1_" + _fill(ALNUM, 43),
     # --- SECRETS05 : SCM and package registries -------------------------
     "github_token": "ghp_" + _fill(ALNUM, 36),
     "github_fine_grained_pat": "github_pat_" + _fill(ALNUM, 22) + "_" + _fill(ALNUM, 59),
@@ -146,7 +158,9 @@ POSITIVE_SAMPLES = {
 
 # $placeholder* strings exist to subtract documentation examples, not to
 # detect secrets, so they are exempt from the positive-sample requirement.
-NON_DETECTION_PATTERNS = {"token"}  # $token drives the entropy rule
+# $digest_64 is a subtraction, not a detection: it exists so a SHA-256 digest
+# on a `token = "..."` line does not read as a Hetzner Terraform token.
+NON_DETECTION_PATTERNS = {"digest_64"}
 
 # Lines that must NOT trigger any non-advisory rule. These are drawn from
 # patterns that genuinely appear across the mabel-dev repositories.
@@ -168,6 +182,20 @@ NEGATIVE_SAMPLES = [
     'password = config.get("password")',
     # hashes and ids that are not credentials
     "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    # --- prefix-less 64-character strings -------------------------------
+    # The Hetzner patterns are the only ones in the ruleset that can match a
+    # token carrying no marker of its own. These lines prove the context
+    # requirement is doing the work: without it, every digest and build id
+    # in the estate is a finding.
+    'BUILD_ID = "' + _fill(ALNUM, 64) + '"',
+    "cache_key = " + _fill(ALNUM, 64),
+    'image_digest = "' + _fill(HEX, 64) + '"',
+    # a SHA-256 digest assigned to a bare `token`, which is what
+    # $hetzner_tf_token would otherwise claim
+    '  token = "' + _fill(HEX, 64) + '"',
+    # env var references, not values
+    "HCLOUD_TOKEN=${{ secrets.HCLOUD_TOKEN }}",
+    'hcloud_token = os.environ["HCLOUD_TOKEN"]',
     "commit 94dd038a1b2c3d4e5f60718293a4b5c6d7e8f900",
     "uuid = 550e8400-e29b-41d4-a716-446655440000",
     # documentation placeholders
@@ -199,6 +227,9 @@ NEGATIVE_SAMPLES = [
     "  *password = passphrase;",
     "  identity->Password = dup_passwd.tbyte_ptr;",
     "self.password = password",
+    # A service-account "type" marker is a label, not a secret; a real key
+    # file is caught by $PKCS8_private_key and $gcp_private_key_id.
+    """_stub_kms(monkeypatch, lambda ciphertext, kms_key: b'{"type": "service_account"}')""",
     # NOTE: published-but-credential-shaped constants (Azurite's emulator
     # key, AWS's documented example pair) are deliberately NOT here. They
     # *do* match at the rule level, by design - SECRETS00 marks them and the
@@ -260,6 +291,52 @@ class TestPositiveMatches(unittest.TestCase):
             if name not in matched:
                 failures.append(f"  ${name}: did not match its own sample")
         self.assertEqual([], failures, "Dead or mis-escaped patterns:\n" + "\n".join(failures))
+
+
+class TestEntropyRule(unittest.TestCase):
+    """
+    SECRETS01 once asked for more than 6 bits per character from at most 64
+    characters, which no string can have, so it never fired. Prove it fires
+    on random tokens and stays quiet on the long strings code is full of.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rules = compile_rules()
+
+    def _fires(self, line: str) -> bool:
+        return any(m.rule == "SECRETS01" for m in self.rules.match(data=line))
+
+    def test_fires_on_random_tokens(self):
+        for line in [
+            'SESSION_SECRET = "' + _fill(ALNUM, 40) + '"',
+            "key: " + _fill(B64, 32),
+            # the token is second on the line, so it is not the first match
+            "some_long_identifier_name = " + _fill(ALNUM, 30),
+        ]:
+            with self.subTest(line=line):
+                self.assertTrue(self._fires(line))
+
+    def test_quiet_on_digests_ids_and_names(self):
+        for line in [
+            'image_digest = "' + _fill(HEX, 64) + '"',
+            "uuid = 550e8400-e29b-41d4-a716-446655440000",
+            "def some_long_function_name_here(argument_number_one):",
+            'x = "' + "a" * 40 + '"',
+        ]:
+            with self.subTest(line=line):
+                self.assertFalse(self._fires(line))
+
+    def test_one_match_per_token(self):
+        line = "key: " + _fill(ALNUM, 40)
+        offsets = [
+            i.offset
+            for m in self.rules.match(data=line)
+            if m.rule == "SECRETS01"
+            for s in m.strings
+            for i in s.instances
+        ]
+        self.assertEqual([5], offsets)
 
 
 class TestNegativeMatches(unittest.TestCase):
